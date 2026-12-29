@@ -9,6 +9,8 @@ import {
 import { renderHeadTags } from './utils';
 
 export interface DropInBlogExpressOptions extends DropInBlogConfig {
+  /** Public URL of the blog, for when a proxy changes the Host header. Defaults to DROPINBLOG_BLOG_URL. */
+  blogUrl?: string;
   renderHtml?: (options: {
     content: string;
     headDescriptors: HeadDescriptor[];
@@ -18,11 +20,49 @@ export interface DropInBlogExpressOptions extends DropInBlogConfig {
   notFoundHandler?: RequestHandler;
 }
 
+function getRequestOrigin(req: Request): string | undefined {
+  const host = req.get('host');
+  if (!host) return undefined;
+  const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+  // Chained proxies can send a list, such as "https, http"; the first is the visitor's
+  const proto = req.get('x-forwarded-proto')?.split(',')[0].trim() || (isLocal ? 'http' : 'https');
+  return `${proto}://${host}`;
+}
+
 export function createDropInBlogExpressMiddleware(
   options: DropInBlogExpressOptions = {}
 ): RequestHandler {
-  const { renderHtml, onError, notFoundHandler, ...config } = options;
-  const { router, client, config: resolvedConfig } = createDropInBlogCore(config);
+  const {
+    renderHtml,
+    onError,
+    notFoundHandler,
+    blogUrl: configuredBlogUrl = process.env.DROPINBLOG_BLOG_URL,
+    ...config
+  } = options;
+  let core = createDropInBlogCore(config);
+  let coreBlogUrl: string | undefined;
+  const resolvedConfig = core.config;
+
+  // The API builds every link from the blog's address and saves it as the Blog URL
+  // when none is set, so every request sends it. A new address gets a new core, so
+  // the cache never serves a page whose links point at another host.
+  const getCore = (req: Request) => {
+    const origin = getRequestOrigin(req);
+    const blogUrl = configuredBlogUrl || (origin && `${origin}${resolvedConfig.basePath}`);
+    if (blogUrl && blogUrl !== coreBlogUrl) {
+      core = createDropInBlogCore({
+        ...config,
+        fetchImpl: (input, init) => {
+          const url = new URL(input as string);
+          url.searchParams.set('blogurl', blogUrl);
+          return resolvedConfig.fetchImpl(url.toString(), init);
+        },
+      });
+      coreBlogUrl = blogUrl;
+    }
+    return core;
+  };
+
   const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const basePathPattern = escapeRegExp(resolvedConfig.basePath);
   const sitemapPath = normalizePathname(`${resolvedConfig.basePath}/sitemap.xml`);
@@ -40,7 +80,7 @@ export function createDropInBlogExpressMiddleware(
   );
 
   return async (req: Request, res: Response, next: NextFunction) => {
-
+    const { router, client } = getCore(req);
     const rawPath = req.originalUrl?.split('?')[0] ?? req.path;
     const pathname = normalizePathname(rawPath);
 
